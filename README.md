@@ -1,7 +1,6 @@
-
----
-
 # Thermivo 🏢🔥
+
+[![](https://img.shields.io/badge/GitHub-Repo-blue?style=for-the-badge&logo=github)](https://github.com/Ghostbusters-ace/thermivo-app/tree/main)
 
 **Thermivo** est une application mobile développée avec **Flutter** pour la gestion intelligente des bâtiments (*Smart Building*).
 Elle permet aux **propriétaires** de superviser leurs bâtiments à distance et de visualiser les changements en temps réel grâce à MQTT.
@@ -98,8 +97,8 @@ lib/
 1. Cloner le dépôt :
 
 ```bash
-git clone https://github.com/tonusername/thermivo.git
-cd thermivo
+git clone https://github.com/Ghostbusters-ace/thermivo-app.git
+cd thermivo-app
 ```
 
 2. Installer les dépendances :
