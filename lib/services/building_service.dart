@@ -1,10 +1,22 @@
+import 'dart:math';
+
 import '../models/building.dart';
 import '../models/room.dart';
-import 'temperature_service.dart';
 import 'supabase_manager.dart';
 
 class BuildingService {
   static final _client = SupabaseManager.client;
+  static final _random = Random();
+
+  // --- Fonctions utilitaires déplacées ici ---
+  static double _randomBuildingTemperature({double min = 18, double max = 26}) {
+    return min + _random.nextDouble() * (max - min);
+  }
+
+  static double _randomRoomOffset({double offset = 2.0}) {
+    return (_random.nextDouble() * offset * 2) - offset;
+  }
+  // ------------------------------------------
 
   /// Crée un building avec 1 room par défaut
   static Future<Building> addBuilding({
@@ -15,8 +27,8 @@ class BuildingService {
     final user = _client.auth.currentUser;
     if (user == null) throw Exception('Utilisateur non connecté');
 
-    // Générer température globale
-    final buildingTemp = TemperatureService.randomBuildingTemperature();
+    // Utilise la fonction locale maintenant
+    final buildingTemp = _randomBuildingTemperature();
 
     // Créer le building
     final res = await _client.from('buildings').insert([{
@@ -31,7 +43,7 @@ class BuildingService {
     building.temperature = buildingTemp;
 
     // Créer 1 room par défaut
-    final roomTemp = buildingTemp + TemperatureService.randomRoomOffset();
+    final roomTemp = buildingTemp + _randomRoomOffset();
     final roomRes = await _client.from('rooms').insert([{
       'name': 'Pièce principale',
       'floor': 1,
@@ -63,7 +75,7 @@ class BuildingService {
           building.temperature ??= 20;
 
           for (var r in building.rooms) {
-            r.temperature ??= building.temperature! + TemperatureService.randomRoomOffset();
+            r.temperature ??= building.temperature! + _randomRoomOffset();
           }
           return building;
         }).toList();

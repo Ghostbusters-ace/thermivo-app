@@ -1,54 +1,93 @@
-import 'dart:math';
+import 'dart:async';
+import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'mqtt_service.dart';
 
-class TemperatureService {
-  static final _random = Random();
+class TemperatureService extends ChangeNotifier {
+  final MqttService _mqttService;
+  final SupabaseClient _supabaseClient;
+  final String _roomId;
 
-  /// Génère une température aléatoire pour un building
-  static double randomBuildingTemperature({double min = 18, double max = 26}) {
-    return min + _random.nextDouble() * (max - min);
+  double _currentTemperature;
+  double _targetTemperature;
+
+  Timer? _debounce;
+
+  TemperatureService({
+    required MqttService mqttService,
+    required SupabaseClient supabaseClient,
+    required String roomId,
+    required double initialTemperature,
+  })  : _mqttService = mqttService,
+        _supabaseClient = supabaseClient,
+        _roomId = roomId,
+        _currentTemperature = initialTemperature,
+        _targetTemperature = initialTemperature {
+    _subscribeToRoomTemperature();
   }
 
-  /// Offset aléatoire pour les rooms ±2°C par défaut
-  static double randomRoomOffset({double maxOffset = 2}) {
-    return _random.nextDouble() * maxOffset * (_random.nextBool() ? 1 : -1);
+  // --- Getters pour l'UI ---
+  double get currentTemperature => _currentTemperature;
+  double get targetTemperature => _targetTemperature;
+
+  // --- Logique d'abonnement et de mise à jour --- 
+
+  void _subscribeToRoomTemperature() {
+    // CORRECTION : On utilise le même format de topic que toi
+    final topic = 'thermivo/room/$_roomId/temperature';
+    _mqttService.subscribe(topic, (payload) {
+      try {
+        final data = jsonDecode(payload);
+        final newTemp = (data['value'] as num?)?.toDouble();
+        if (newTemp != null) {
+          _currentTemperature = newTemp;
+          _targetTemperature = newTemp;
+          notifyListeners(); // Prévient l'UI de se redessiner
+        }
+      } catch (e) {
+        print('Erreur de parsing du payload MQTT: $e');
+      }
+    });
   }
 
-  /// Modifier température et enregistrer le log
-  static Future<void> changeTemperature({
-    required String targetId,
-    required String targetType,
-    required double newValue,
-  }) async {
-    final client = Supabase.instance.client;
-    final userId = client.auth.currentUser?.id;
-    if (userId == null) throw Exception('Utilisateur non connecté');
+  // --- Actions depuis l'UI ---
 
-    final table = targetType == 'building' ? 'buildings' : 'rooms';
-    final res = await client.from(table).select('temperature').eq('id', targetId).single();
-    final oldValue = (res['temperature'] as num?)?.toDouble() ?? newValue;
+  void setTargetTemperature(double newTarget) {
+    _targetTemperature = newTarget;
+    notifyListeners();
 
-    // Update température
-    await client.from(table).update({'temperature': newValue}).eq('id', targetId);
+    if (_debounce?.isActive ?? false) _debounce!.cancel();
+    _debounce = Timer(const Duration(milliseconds: 500), () {
+      _publishAndLogTemperatureChange();
+    });
+  }
 
-    // Log
-    await client.from('temperature_logs').insert({
-      'target_id': targetId,
-      'target_type': targetType,
+  Future<void> _publishAndLogTemperatureChange() async {
+    final userId = _supabaseClient.auth.currentUser?.id;
+    if (userId == null) return;
+
+    // Publier sur MQTT
+
+    if
+
+    final topic = 'thermivo/room/$_roomId/temperature';
+    final payload = '{"value": $_targetTemperature}';
+    _mqttService.publish(topic, payload);
+
+    await _supabaseClient.from('temperature_logs').insert({
+      'target_id': _roomId,
+      'target_type': 'room',
       'user_id': userId,
-      'old_value': oldValue,
-      'new_value': newValue,
+      'old_value': _currentTemperature,
+      'new_value': _targetTemperature,
       'changed_at': DateTime.now().toIso8601String(),
     });
+  }
 
-    // Ajouter notification pour le gestionnaire
-    await client.from('notifications').insert({
-      'building_id': targetType == 'building' ? targetId : null,
-      'room_id': targetType == 'room' ? targetId : null,
-      'user_id': userId,
-      'message': 'Nouvelle demande de changement de température: ${oldValue.toStringAsFixed(1)} → ${newValue.toStringAsFixed(1)} °C',
-      'read': false,
-      'created_at': DateTime.now().toIso8601String(),
-    });
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    super.dispose();
   }
 }

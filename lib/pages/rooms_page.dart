@@ -1,6 +1,6 @@
-import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:mqtt_client/mqtt_client.dart';
+import 'package:provider/provider.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:thermivo_app/pages/auth_page.dart';
 import '../models/building.dart';
 import '../models/room.dart';
@@ -9,6 +9,9 @@ import '../services/mqtt_service.dart';
 import '../services/room_service.dart';
 import '../services/temperature_service.dart';
 
+// --------------------------------------------------------------------------
+// Page principale qui affiche la liste des pièces
+// --------------------------------------------------------------------------
 class RoomsPage extends StatefulWidget {
   final Building building;
 
@@ -19,45 +22,52 @@ class RoomsPage extends StatefulWidget {
 }
 
 class _RoomsPageState extends State<RoomsPage> {
-  late Timer _timer;
-  final MqttService mqttService = MqttService();
-
+  final MqttService _mqttService = MqttService();
+  // Un map pour garder un service par pièce
+  final Map<String, TemperatureService> _roomServices = {};
 
   @override
   void initState() {
     super.initState();
-    _timer = Timer.periodic(const Duration(seconds: 10), (_) {
-      if (!mounted) return;
-      setState(() {}); // redraw pour mettre à jour les températures
-    });
+    _connectAndSetupServices();
+  }
 
-    mqttService.connect();
+  Future<void> _connectAndSetupServices() async {
+    // On se connecte une seule fois au broker MQTT
+    await _mqttService.connect();
+
+    // Pour chaque pièce existante, on crée son propre TemperatureService
+    for (final room in widget.building.rooms) {
+      _setupServiceForRoom(room);
+    }
+    // On rafraîchit l'UI une fois que tout est prêt
+    setState(() {});
+  }
+
+  // Crée et configure le service pour une pièce donnée
+  void _setupServiceForRoom(Room room) {
+    final tempService = TemperatureService(
+      mqttService: _mqttService,
+      supabaseClient: Supabase.instance.client,
+      roomId: room.id,
+      initialTemperature: room.temperature ?? 22.0, // Température initiale
+    );
+    _roomServices[room.id] = tempService;
   }
 
   @override
   void dispose() {
-    _timer.cancel();
-    super.dispose();
-  }
-
-  double mapFanToTemperature(double baseTemp, double fanPercent) {
-    // Exemple simple : chaque % du fan réduit la température d'un petit facteur
-    final delta = (fanPercent / 100) * 2; // max -2°C si fan 100%
-    return baseTemp - delta;
-  }
-
-  Future<void> ensureMqttConnected() async {
-    if (mqttService.client.connectionStatus?.state !=
-        MqttConnectionState.connected) {
-      print('🔄 MQTT pas connecté, tentative de connexion...');
-      await MqttService().connect();
+    // On nettoie tous les services avant de quitter la page
+    for (final service in _roomServices.values) {
+      service.dispose();
     }
+    _mqttService.disconnect();
+    super.dispose();
   }
 
   Future<void> addRoom() async {
     final textController = TextEditingController();
 
-    // 1️⃣ Demande du nom de la room
     final roomName = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -82,143 +92,19 @@ class _RoomsPageState extends State<RoomsPage> {
 
     if (roomName == null || roomName.isEmpty) return;
 
-    // 2️⃣ Crée la room en BDD
     final newRoom = await RoomService.addRoomWithTemp(
       buildingId: widget.building.id,
       name: roomName,
       buildingTemp: widget.building.temperature ?? 22,
     );
 
-    // ⚡ Assure que MQTT est connecté
-    await ensureMqttConnected();
+    // On crée et configure le service pour la NOUVELLE pièce
+    _setupServiceForRoom(newRoom);
 
-    // 3️⃣ Publie la température initiale et fanPercent
-    mqttService.publish(
-      'thermivo/room/${newRoom.id}/temperature',
-      newRoom.temperature!.toStringAsFixed(1),
-    );
-
-    mqttService.publish('thermivo/room/${newRoom.id}/fan', '0');
-
-    // 4️⃣ S’abonner aux topics MQTT
-    mqttService.subscribe('thermivo/room/${newRoom.id}/temperature', (value) {
-      setState(() {
-        newRoom.temperature = double.tryParse(value) ?? newRoom.temperature;
-      });
-    });
-
-    mqttService.subscribe('thermivo/room/${newRoom.id}/fan', (value) {
-      setState(() {
-        newRoom.fanPercent = double.tryParse(value) ?? 0;
-        newRoom.temperature = mapFanToTemperature(
-          newRoom.temperature!,
-          newRoom.fanPercent!,
-        );
-      });
-    });
-
-    // 5️⃣ Ajouter la room à l’UI
+    // On met à jour l'UI
     setState(() {
       widget.building.rooms.add(newRoom);
     });
-  }
-  double mapTemperatureToFan(double temperature) {
-    // Exemple simple : plus il fait chaud, plus le fan tourne
-    // On suppose que baseTemp = 22°C = 0%, 30°C = 100%
-    const baseTemp = 22.0;
-    const maxTemp = 30.0;
-
-    double percent = ((temperature - baseTemp) / (maxTemp - baseTemp)) * 100;
-
-    if (percent < 0) percent = 0;
-    if (percent > 100) percent = 100;
-
-    return percent;
-  }
-
-
-  void editTemperature(Room room) async {
-
-    final textController = TextEditingController(
-      text: room.temperature?.toStringAsFixed(1) ?? '22',
-    );
-
-    final newTempStr = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('Modifier la température de ${room.name}'),
-        content: TextField(
-          controller: textController,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(suffixText: '°C'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Annuler'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, textController.text),
-            child: const Text('Valider'),
-          ),
-        ],
-      ),
-    );
-
-    if (newTempStr != null) {
-      final newTemp = double.tryParse(newTempStr);
-      if (newTemp != null) {
-        setState(() => room.temperature = newTemp);
-
-        final percent = mapTemperatureToFan(newTemp);
-        room.fanPercent = percent;
-        await mqttService.connect();
-
-        // 🔹 Publish MQTT avec if/else propre
-        if (mqttService.client.connectionStatus?.state ==
-            MqttConnectionState.connected) {
-          mqttService.publish(
-            room.mqttTopic,
-            newTemp.toStringAsFixed(1),
-          );
-          mqttService.publish(
-            'thermivo/room/room_1/fan',
-            percent.toStringAsFixed(0),
-          );
-          mqttService.publish(
-            'thermivo/room/room_1/temperature/fan',
-            percent.toStringAsFixed(0),
-          );
-          print('✅ Température publiée sur MQTT pour ${room.name}');
-        } else {
-          print('⚠ MQTT pas connecté, tentative de reconnexion...');
-          try {
-            await mqttService.connect();
-            if (mqttService.client.connectionStatus?.state ==
-                MqttConnectionState.connected) {
-              mqttService.publish(room.mqttTopic, newTemp.toStringAsFixed(1));
-              print(
-                '✅ Température publiée après reconnexion pour ${room.name}',
-              );
-            } else {
-              print('❌ Impossible de publier, MQTT toujours déconnecté');
-            }
-          } catch (e) {
-            print('❌ Erreur lors de la reconnexion MQTT: $e');
-          }
-        }
-      }
-    }
-  }
-
-  Color getTempColor(double temp) {
-    if (temp >= 24) {
-      return const Color(0xFFF59E0B); // chaud → orange
-    } else if (temp <= 18) {
-      return const Color(0xff3b5fc0); // froid → bleu
-    } else {
-      return const Color(0xFFFFD166); // moyen → jaune clair
-    }
   }
 
   @override
@@ -248,53 +134,90 @@ class _RoomsPageState extends State<RoomsPage> {
         child: const Icon(Icons.add),
       ),
       body: rooms.isEmpty
-          ? const Center(
-              child: Text(
-                'Aucune pièce pour ce bâtiment',
-                style: TextStyle(fontSize: 18),
-              ),
-            )
+          ? const Center(child: Text('Aucune pièce pour ce bâtiment'))
           : ListView.builder(
               padding: const EdgeInsets.all(12),
               itemCount: rooms.length,
               itemBuilder: (context, index) {
                 final room = rooms[index];
-                return Card(
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(16),
-                  ),
-                  elevation: 4,
-                  margin: const EdgeInsets.symmetric(vertical: 8),
-                  child: ListTile(
-                    leading: const Icon(Icons.thermostat, color: Colors.orange),
-                    title: Text(
-                      room.name,
-                      style: const TextStyle(
-                        fontSize: 18,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    subtitle: Row(
-                      children: [
-                        Icon(
-                          Icons.thermostat,
-                          color: getTempColor(room.temperature ?? 22),
-                          size: 20,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          '${room.temperature?.toStringAsFixed(1) ?? "–"} °C',
-                        ),
-                      ],
-                    ),
-                    trailing: IconButton(
-                      icon: const Icon(Icons.edit, color: Colors.blue),
-                      onPressed: () => editTemperature(room),
-                    ),
-                  ),
+                final service = _roomServices[room.id];
+
+                if (service == null) {
+                  // Cas de sécurité, si le service n'est pas encore prêt
+                  return const Card(child: ListTile(title: Text("Chargement de la pièce...")));
+                }
+
+                // On fournit le service à notre widget RoomCard
+                return ChangeNotifierProvider.value(
+                  value: service,
+                  child: RoomCard(room: room),
                 );
               },
             ),
+    );
+  }
+}
+
+// --------------------------------------------------------------------------
+// Nouveau Widget pour afficher UNE SEULE pièce
+// --------------------------------------------------------------------------
+class RoomCard extends StatelessWidget {
+  final Room room;
+
+  const RoomCard({super.key, required this.room});
+
+  Color getTempColor(double temp) {
+    if (temp >= 24) return const Color(0xFFF59E0B);
+    if (temp <= 18) return const Color(0xff3b5fc0);
+    return const Color(0xFFFFD166);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // On utilise context.watch pour écouter les changements du service
+    final tempService = context.watch<TemperatureService>();
+
+    return Card(
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      elevation: 4,
+      margin: const EdgeInsets.symmetric(vertical: 8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 8.0),
+        child: Column(
+          children: [
+            // -- Affichage de l'état actuel --
+            ListTile(
+              leading: Icon(Icons.thermostat, color: getTempColor(tempService.currentTemperature)),
+              title: Text(room.name, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              subtitle: Text('Actuellement : ${tempService.currentTemperature.toStringAsFixed(1)} °C'),
+            ),
+
+            // -- Contrôle de l'état désiré --
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16.0),
+              child: Row(
+                children: [
+                  const Text('Cible:', style: TextStyle(color: Colors.grey)),
+                  Expanded(
+                    child: Slider(
+                      min: 15,
+                      max: 30,
+                      divisions: 30, // Pour un effet "cran par cran"
+                      label: tempService.targetTemperature.toStringAsFixed(1),
+                      value: tempService.targetTemperature,
+                      onChanged: (newValue) {
+                        // Quand l'utilisateur bouge le slider...
+                        tempService.setTargetTemperature(newValue);
+                      },
+                    ),
+                  ),
+                  Text('${tempService.targetTemperature.toStringAsFixed(1)}°', style: const TextStyle(fontWeight: FontWeight.bold)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
